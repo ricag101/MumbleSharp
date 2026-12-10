@@ -18,12 +18,13 @@ namespace MumbleSharp.Audio.Codecs.Opus
         /// <param name="sampleBits">The sample bit depth.</param>
         /// <param name="sampleChannels">The sample channels (1 for mono, 2 for stereo).</param>
         /// <param name="frameSize">Size of the frame in samples.</param>
-        public OpusCodec(int sampleRate = Constants.DEFAULT_AUDIO_SAMPLE_RATE, byte sampleBits = Constants.DEFAULT_AUDIO_SAMPLE_BITS, byte channels = Constants.DEFAULT_AUDIO_SAMPLE_CHANNELS, ushort frameSize = Constants.DEFAULT_AUDIO_FRAME_SIZE)
+        /// <param name="bitrate">Encoder bitrate in bits per second.</param>
+        public OpusCodec(int sampleRate = Constants.DEFAULT_AUDIO_SAMPLE_RATE, byte sampleBits = Constants.DEFAULT_AUDIO_SAMPLE_BITS, byte channels = Constants.DEFAULT_AUDIO_SAMPLE_CHANNELS, ushort frameSize = Constants.DEFAULT_AUDIO_FRAME_SIZE, int bitrate = Constants.DEFAULT_AUDIO_BITRATE)
         {
             _sampleRate = sampleRate;
             _frameSize = frameSize;
             _decoder = new OpusDecoder(sampleRate, channels) { EnableForwardErrorCorrection = true };
-            _encoder = new OpusEncoder(sampleRate, channels) { EnableForwardErrorCorrection = true };
+            _encoder = new OpusEncoder(sampleRate, channels) { EnableForwardErrorCorrection = true, Bitrate = bitrate };
         }
 
         public byte[] Decode(byte[] encodedData)

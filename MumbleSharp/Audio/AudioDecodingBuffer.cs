@@ -13,6 +13,7 @@ namespace MumbleSharp.Audio
     {
         private readonly int _sampleRate;
         private readonly ushort _frameSize;
+        private readonly int _bytesPerSample;
         public WaveFormat WaveFormat { get; private set; }
         private int _decodedOffset;
         private int _decodedCount;
@@ -31,6 +32,7 @@ namespace MumbleSharp.Audio
             WaveFormat = new WaveFormat(sampleRate, sampleBits, sampleChannels);
             _sampleRate = sampleRate;
             _frameSize = frameSize;
+            _bytesPerSample = (sampleBits / 8) * sampleChannels;
             _decodedBuffer = new byte[sampleRate * (sampleBits / 8) * sampleChannels];
         }
 
@@ -79,7 +81,7 @@ namespace MumbleSharp.Audio
             if (readCount == 0)
             {
                 //Return silence
-                Array.Clear(buffer, 0, count);
+                Array.Clear(buffer, offset, count);
                 return count;
             }
 
@@ -163,10 +165,6 @@ namespace MumbleSharp.Audio
             if (_decodedCount == 0)
                 _decodedOffset = 0;
 
-            //If the offset is nearing the end of the buffer then copy the data back to offset 0
-            if ((_decodedOffset > _decodedCount) && (_decodedOffset + _decodedCount) > _decodedBuffer.Length * 0.9)
-                Buffer.BlockCopy(_decodedBuffer, _decodedOffset, _decodedBuffer, 0, _decodedCount);
-
             return readCount;
         }
 
@@ -186,9 +184,33 @@ namespace MumbleSharp.Audio
             //    _codec.Decode(null);
 
             var d = _codec.Decode(packet.Value.Data);
-            _nextSequenceToDecode = packet.Value.Sequence + d.Length / (_sampleRate / _frameSize);
+            if (d == null || d.Length == 0)
+                return true; // undecodable packet: skip it, keep going
 
-            Array.Copy(d, 0, _decodedBuffer, _decodedOffset, d.Length);
+            // Sequence numbers count 10 ms frames. The old formula (bytes / 50) put the next expected
+            // sequence ~38 frames ahead after every 20 ms packet, so most following packets were thrown
+            // away as "already missed" -> choppy audio.
+            int samplesPerChannel = d.Length / _bytesPerSample;
+            _nextSequenceToDecode = packet.Value.Sequence + Math.Max(1, samplesPerChannel / (_sampleRate / 100));
+
+            // Append after the data that hasn't been read yet. (The old code wrote at the read position,
+            // overwriting unread audio whenever a packet was longer than one read, e.g. 40/60 ms packets.)
+            if (_decodedOffset + _decodedCount + d.Length > _decodedBuffer.Length)
+            {
+                Buffer.BlockCopy(_decodedBuffer, _decodedOffset, _decodedBuffer, 0, _decodedCount);
+                _decodedOffset = 0;
+            }
+            if (_decodedCount + d.Length > _decodedBuffer.Length)
+            {
+                // More than a second queued: drop the oldest audio instead of overflowing
+                int drop = _decodedCount + d.Length - _decodedBuffer.Length;
+                _decodedOffset += drop;
+                _decodedCount -= drop;
+                Buffer.BlockCopy(_decodedBuffer, _decodedOffset, _decodedBuffer, 0, _decodedCount);
+                _decodedOffset = 0;
+            }
+
+            Array.Copy(d, 0, _decodedBuffer, _decodedOffset + _decodedCount, d.Length);
             _decodedCount += d.Length;
             return true;
         }

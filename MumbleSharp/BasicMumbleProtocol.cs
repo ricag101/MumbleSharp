@@ -59,6 +59,18 @@ namespace MumbleSharp
         private Exception _encodingThreadException;
         private UInt32 sequenceIndex;
 
+        /// <summary>
+        /// Length of each outgoing voice packet in 10 ms frames: 1, 2, 4 or 6 (10/20/40/60 ms). Default 2.
+        /// Must be set before the connection completes (ServerSync).
+        /// </summary>
+        public int FramesPerPacket { get; set; } = Constants.DEFAULT_FRAMES_PER_PACKET;
+
+        /// <summary>
+        /// Opus bitrate for outgoing voice in bits per second. Default 40000.
+        /// Must be set before the connection completes (ServerSync).
+        /// </summary>
+        public int AudioBitrate { get; set; } = Constants.DEFAULT_AUDIO_BITRATE;
+
         public bool IsEncodingThreadRunning { get; set; }
 
         private int _audioSampleRate;
@@ -588,7 +600,7 @@ namespace MumbleSharp
 
             if (Connection.VoiceSupportEnabled)
             {
-                _encodingBuffer = new AudioEncodingBuffer(_audioSampleRate, _audioSampleBits, _audioSampleChannels, _audioFrameSize);
+                _encodingBuffer = new AudioEncodingBuffer(_audioSampleRate, _audioSampleBits, _audioSampleChannels, _audioFrameSize, FramesPerPacket, AudioBitrate);
                 _encodingThread.Start();
             }
 
@@ -621,35 +633,31 @@ namespace MumbleSharp
 
                     if (encodedTargettedSpeech.HasValue)
                     {
-                        int maxSize = 480;
+                        var speech = encodedTargettedSpeech.Value;
 
-                        //taken from JS port
-                        for (int currentOffset = 0; currentOffset < encodedTargettedSpeech.Value.EncodedPcm.Length;)
-                        {
-                            int currentBlockSize = Math.Min(encodedTargettedSpeech.Value.EncodedPcm.Length - currentOffset, maxSize);
+                        // One Opus packet per voice packet. (The old code split packets into 480-byte pieces,
+                        // which receivers cannot decode.)
+                        byte type = TransmissionCodec == SpeechCodecs.Opus ? (byte)4 : (byte)0;
+                        //originaly [type = codec_type_id << 5 | whistep_chanel_id].
+                        var typeTarget = (byte)(type << 5 | (int)speech.Target);
+                        byte[] sequence = Var64.writeVarint64_alternative((UInt64)sequenceIndex);
 
-                            byte type = TransmissionCodec == SpeechCodecs.Opus ? (byte)4 : (byte)0;
-                            //originaly [type = codec_type_id << 5 | whistep_chanel_id].
-                            var typeTarget = (byte)(type << 5 | (int)encodedTargettedSpeech.Value.Target);
-                            byte[] sequence = Var64.writeVarint64_alternative((UInt64)sequenceIndex);
+                        // Opus size field: 13-bit length, bit 0x2000 marks the last packet of a transmission.
+                        UInt64 sizeField = (UInt64)speech.EncodedPcm.Length | (speech.IsLast ? 0x2000UL : 0UL);
+                        byte[] header = Var64.writeVarint64_alternative(sizeField);
 
-                            // Client side voice header.
-                            byte[] voiceHeader = new byte[1 + sequence.Length];
-                            voiceHeader[0] = typeTarget;
-                            sequence.CopyTo(voiceHeader, 1);
+                        byte[] packedData = new byte[1 + sequence.Length + header.Length + speech.EncodedPcm.Length];
+                        packedData[0] = typeTarget;
+                        sequence.CopyTo(packedData, 1);
+                        header.CopyTo(packedData, 1 + sequence.Length);
+                        speech.EncodedPcm.CopyTo(packedData, 1 + sequence.Length + header.Length);
 
-                            byte[] header = Var64.writeVarint64_alternative((UInt64)currentBlockSize);
-                            byte[] packedData = new byte[voiceHeader.Length + header.Length + currentBlockSize];
+                        Connection?.SendVoice(new ArraySegment<byte>(packedData));
 
-                            Array.Copy(voiceHeader, 0, packedData, 0, voiceHeader.Length);
-                            Array.Copy(header, 0, packedData, voiceHeader.Length, header.Length);
-                            Array.Copy(encodedTargettedSpeech.Value.EncodedPcm, currentOffset, packedData, voiceHeader.Length + header.Length, currentBlockSize);
-
-                            Connection?.SendVoice(new ArraySegment<byte>(packedData));
-
-                            sequenceIndex++;
-                            currentOffset += currentBlockSize;
-                        }
+                        // Mumble's sequence number counts 10 ms frames, not packets. Receivers (desktop Mumble,
+                        // Mumla) place audio in their jitter buffer by sequence * 10 ms, so +1 per 20 ms packet
+                        // made packets overlap and get dropped -> broken, garbled speech.
+                        sequenceIndex += (UInt32)speech.Frames;
                     }
                     else
                     {
@@ -730,7 +738,8 @@ namespace MumbleSharp
                 throw new InvalidOperationException("Voice Support is disabled with this connection");
 
             _encodingBuffer.Stop();
-            sequenceIndex = 0;
+            // The sequence keeps counting (like desktop Mumble). Resetting it here raced with packets
+            // still being encoded, and receivers could drop the start of the next transmission as "late".
         }
         #endregion
 
